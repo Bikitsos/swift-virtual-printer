@@ -132,7 +132,7 @@ def _rest_status(host: str, port: int, timeout: float = 8.0) -> FiscalStatus:
 IMAGE_PLACEHOLDER = "[ΕΙΚΟΝΑ]"  # required by the driver wherever a graphic is printed
 DOC_ENCODING = "cp1253"  # Greek Windows code page, one of those the driver accepts
 LEGAL_RECEIPT = "**** LEGAL RECEIPT ****"
-NO_SIGNATURE_TEXT = "There is no fiscal signature due to FSD failure"
+NO_SIGNATURE_TEXT = "There is no fiscal signature due to FES failure"
 
 
 @dataclass(frozen=True)
@@ -346,8 +346,10 @@ def replace_signature(final: bytes, result: SignResult, paper_dots: int) -> byte
     width = chars_per_line(paper_dots)
     for legal in (True, False):
         failed = signature_escpos(SignResult(False), width, legal)
-        if failed in final:
-            return final.replace(failed, signature_escpos(result, width, legal), 1)
+        # v1.2.0 printed "FSD failure"; same length, so the wrapping is identical.
+        for variant in (failed, failed.replace(b"FES failure", b"FSD failure")):
+            if variant in final:
+                return final.replace(variant, signature_escpos(result, width, legal), 1)
     legacy = _legacy_failed_block(width)
     if legacy in final:
         legal = _needs_legal(EscPosParser(paper_dots).parse(final.replace(legacy, b"")))

@@ -131,7 +131,7 @@ If signing fails (driver not reachable, device disconnected, paper end, Z time l
 ```
             **** LEGAL RECEIPT ****
 
-There is no fiscal signature due to FSD failure
+There is no fiscal signature due to FES failure
 ```
 
 A tray warning appears, the error is logged, and the job shows in **red as UNSIGNED** in the main window. The job's JSON gets a `"fiscal"` section with the `doc` that was sent and either the signature data (`signature`, `device_serial`, `z_no`, `daily_signatures`, `total_signatures`, `date`, `time`) or the `error`. On the command line: `--fiscal-sign [--fiscal-host 127.0.0.1] [--fiscal-port 9999]`.
@@ -174,7 +174,7 @@ Signature:
 AF5323E9467CECE64BC25E2AC327B85AF300CD7D
 ```
 
-If it fails, the Z report prints *There is no fiscal signature due to FSD failure*. It appears in red as **Z FAILED** in the main window. It is **not** retried automatically (a retry would close the fiscal day): the receipts are signed when the device is back and are part of the next Z. You can still select it and click **Re-sign / Retry Z**. The same check prevents a second Z if the day was closed in the meantime. Z reports are listed with type *Z report* and status *Z issued*, *Z (day already closed)* or *Z FAILED*. On the command line: `--fiscal-z`.
+If it fails, the Z report prints *There is no fiscal signature due to FES failure*. It appears in red as **Z FAILED** in the main window. It is **not** retried automatically (a retry would close the fiscal day): the receipts are signed when the device is back and are part of the next Z. You can still select it and click **Re-sign / Retry Z**. The same check prevents a second Z if the day was closed in the meantime. Z reports are listed with type *Z report* and status *Z issued*, *Z (day already closed)* or *Z FAILED*. On the command line: `--fiscal-z`.
 
 #### Cyprus test scenarios
 
