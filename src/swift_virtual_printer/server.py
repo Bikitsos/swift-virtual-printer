@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer, Signal
@@ -14,7 +14,9 @@ from PySide6.QtNetwork import QHostAddress, QNetworkInterface, QTcpServer, QTcpS
 from . import APP_NAME, __version__
 from .classify import ReceiptRule, remove_lines
 from .escpos import Cut, EscPosParser, elements_to_lines
-from .fiscal import FiscalSettings, SignResult, build_doc, insert_signature, issue_z, sign_document
+from .fiscal import (
+    COPY_HEADER, FiscalSettings, SignResult, build_doc, insert_signature, issue_z, replace_signature, sign_document,
+)
 from .forward import NETWORK, ForwardTarget, forward_async
 from .logo import ESC_INIT, LogoSettings, bitmap_to_escpos, inject, load_logo
 from .render import PdfRenderer
@@ -27,6 +29,11 @@ STATUS_ONLINE = b"\x12"
 # GS V 66 0: feed to the cutter position, then partial cut.
 AUTO_CUT = b"\x1dV\x42\x00"
 SUBFOLDERS = ("bin", "pdf", "json", "final")
+# One fiscal device call at a time: new receipts, re-signing and the Z must not interleave.
+_FISCAL_LOCK = threading.RLock()
+# Unsigned receipts of this many days are re-signed automatically when the fiscal device is back.
+RESIGN_DAYS = 31
+RESIGN_INTERVAL_MS = 60 * 1000
 
 
 def misc_dir_for(receipts_dir: Path) -> Path:
@@ -43,6 +50,7 @@ class PrintServer(QObject):
     job_saved = Signal(Path)
     fiscal_failed = Signal(str, str)  # job name, error
     fiscal_warning = Signal(str)
+    resign_finished = Signal(int, int, str, bool)  # signed, not signed, last error, started by the user
     _signed = Signal(object, str, object)
 
     def __init__(
@@ -84,6 +92,13 @@ class PrintServer(QObject):
         self.fiscal_z = fiscal_z
         # Printed lines containing any of these texts are removed from misc (non-fiscal) documents.
         self.misc_remove = tuple(p for p in misc_remove if p.strip())
+        self._fiscal = fiscal_sign or fiscal_z
+        self._resign_busy = False
+        # Set when a receipt printed unsigned; cleared once a re-sign run leaves nothing pending.
+        self._maybe_pending = True
+        self._resign_timer = QTimer(self)
+        self._resign_timer.setInterval(RESIGN_INTERVAL_MS)
+        self._resign_timer.timeout.connect(lambda: self._maybe_pending and self.resign())
         self._signed.connect(self._finish)
         self._logo_bytes = b""
         self.renderer = PdfRenderer(paper_mm, paper_dots)
@@ -114,6 +129,7 @@ class PrintServer(QObject):
             log.info("Adding a paper cut to jobs that have none")
         if self.fiscal_sign:
             log.info("Signing receipts with the fiscal device at %s", self.fiscal_sign)
+            self._resign_timer.start()
         if self.fiscal_z:
             log.info("Issuing the fiscal Z when the POS prints a Z report (%s)", self.fiscal_z)
         if self.misc_remove:
@@ -142,6 +158,7 @@ class PrintServer(QObject):
         return address.isLoopback() or address in QNetworkInterface.allAddresses()
 
     def stop(self) -> None:
+        self._resign_timer.stop()
         if self._server.isListening():
             self._server.close()
             log.info("Stopped listening on %s:%d", self.host, self.port)
@@ -251,18 +268,8 @@ class PrintServer(QObject):
             log.info("Signing %s with the fiscal device...", stem)
             self._run_fiscal(job, doc, lambda: sign_document(settings.host, settings.port, doc), "sign")
         elif category == "zreport" and self.fiscal_z:
-            settings = self.fiscal_z
             log.info("Issuing the fiscal Z (daily zeroset) for %s...", stem)
-
-            def make_z() -> SignResult:
-                unsigned = self._unsigned_receipts_today()
-                if unsigned:
-                    message = f"{unsigned} receipt(s) from today are still unsigned and will not be in this Z"
-                    log.warning("%s", message)
-                    self.fiscal_warning.emit(message)
-                return issue_z(settings.host, settings.port)
-
-            self._run_fiscal(job, "", make_z, "z")
+            self._run_fiscal(job, "", self.make_z, "z")
         else:
             if category == "zreport":
                 log.info("Z report %s received; automatic fiscal Z is off (Settings > Fiscal device)", stem)
@@ -274,7 +281,8 @@ class PrintServer(QObject):
 
         def run() -> None:
             try:
-                result = call()
+                with _FISCAL_LOCK:
+                    result = call()
             except Exception as exc:  # never lose the job because the fiscal call crashed
                 result = SignResult(False, error=f"Fiscal call failed: {exc}", kind=kind)
             try:
@@ -284,17 +292,144 @@ class PrintServer(QObject):
 
         threading.Thread(target=run, name=f"fiscal-{stem}", daemon=True).start()
 
-    def _unsigned_receipts_today(self) -> int:
-        prefix = f"job_{datetime.now():%Y%m%d}_"
-        count = 0
-        for path in (self.output_dir / "json").glob(f"{prefix}*.json"):
+    # -- re-signing receipts that printed without a fiscal signature ------------
+
+    def make_z(self) -> SignResult:
+        """Sign pending receipts first (so they are part of this Z), then issue the fiscal Z."""
+        settings = self._fiscal
+        if settings is None:
+            return SignResult(False, error="Fiscal device not set up", kind="z")
+        with _FISCAL_LOCK:
+            pending = self._pending()
+            if pending:
+                log.info("Signing %d pending receipt(s) before the Z...", len(pending))
+                signed, failed, error = self._resign_locked(pending, False)
+                if failed:
+                    message = f"{failed} receipt(s) could not be signed before the Z and will not be in it: {error}"
+                    log.warning("%s", message)
+                    self._emit(self.fiscal_warning, message)
+            return issue_z(settings.host, settings.port)
+
+    def resign(self, jobs: list[tuple[Path, str]] | None = None, print_after: bool = False) -> bool:
+        """Sign unsigned receipts (and retry failed Zs) in the background; all pending receipts when jobs is None.
+
+        Returns False when the fiscal device isn't set up or a run is already going.
+        """
+        if self._fiscal is None or self._resign_busy:
+            return False
+        self._resign_busy = True
+        manual = jobs is not None
+
+        def run() -> None:
+            signed = failed = 0
+            error = ""
             try:
-                fiscal_record = json.loads(path.read_text(encoding="utf-8")).get("fiscal")
+                with _FISCAL_LOCK:
+                    items = self._pending() if jobs is None else self._items(jobs)
+                    if items:
+                        signed, failed, error = self._resign_locked(items, print_after)
+                if jobs is None and not failed:
+                    self._maybe_pending = False
+            except Exception as exc:  # report instead of killing the thread silently
+                log.exception("Re-signing failed")
+                error = str(exc)
+            finally:
+                self._resign_busy = False
+            if manual or signed or failed:
+                self._emit(self.resign_finished, signed, failed, error, manual)
+
+        threading.Thread(target=run, name="resign", daemon=True).start()
+        return True
+
+    def _emit(self, signal, *args) -> None:
+        try:
+            signal.emit(*args)
+        except RuntimeError:  # server deleted meanwhile (settings applied)
+            pass
+
+    @staticmethod
+    def _read_record(root: Path, stem: str) -> dict:
+        return json.loads((root / "json" / f"{stem}.json").read_text(encoding="utf-8"))
+
+    def _pending(self) -> list[tuple[Path, str, str, str]]:
+        """Unsigned receipts of the last RESIGN_DAYS days, oldest first, as (root, stem, kind, doc)."""
+        items = []
+        for day in range(RESIGN_DAYS - 1, -1, -1):
+            prefix = f"job_{datetime.now() - timedelta(days=day):%Y%m%d}_"
+            for path in sorted((self.output_dir / "json").glob(f"{prefix}*.json")):
+                try:
+                    text = path.read_text(encoding="utf-8")
+                    if '"signed": false' not in text:
+                        continue
+                    record = json.loads(text).get("fiscal") or {}
+                except (OSError, ValueError):
+                    continue
+                if record.get("type", "sign") == "sign" and not record.get("signed") and record.get("doc"):
+                    items.append((self.output_dir, path.stem, "sign", record["doc"]))
+        return items
+
+    def _items(self, jobs: list[tuple[Path, str]]) -> list[tuple[Path, str, str, str]]:
+        items = []
+        for root, stem in jobs:
+            try:
+                record = self._read_record(root, stem).get("fiscal") or {}
             except (OSError, ValueError):
                 continue
-            if fiscal_record and not fiscal_record.get("signed"):
-                count += 1
-        return count
+            if record and not record.get("signed"):
+                kind = record.get("type", "sign")
+                if kind == "z" or record.get("doc"):
+                    items.append((root, stem, kind, record.get("doc", "")))
+        # Receipts first, so they are part of the Z when both are retried together.
+        return sorted(items, key=lambda item: item[2] == "z")
+
+    def _resign_locked(self, items, print_after: bool) -> tuple[int, int, str]:
+        """Sign the items one by one (fiscal lock held); stops at the first failure. Returns (signed, failed, error)."""
+        settings = self._fiscal
+        signed = 0
+        for index, (root, stem, kind, doc) in enumerate(items):
+            try:
+                if (self._read_record(root, stem).get("fiscal") or {}).get("signed"):
+                    continue  # signed meanwhile
+            except (OSError, ValueError):
+                continue
+            if kind == "z":
+                result = self.make_z()
+            else:
+                result = sign_document(settings.host, settings.port, doc)
+            if not result.ok:
+                log.warning("Re-signing %s failed: %s", stem, result.error)
+                return signed, len(items) - index, result.error
+            try:
+                final = self._apply_signature(root, stem, doc, result, copy=print_after)
+            except (OSError, ValueError) as exc:
+                log.error("Signed %s (%s) but could not update its files: %s", stem, result.signature, exc)
+                continue
+            signed += 1
+            log.info("Re-signed %s: %s (Z %s)", stem, result.signature, result.z_no)
+            if print_after and self.forward_target.enabled:
+                forward_async(self.forward_target, final, f"{stem} (copy, signed)")
+        return signed, 0, ""
+
+    def _apply_signature(self, root: Path, stem: str, doc: str, result: SignResult, copy: bool = False) -> bytes:
+        """Put the new signature into the job's final bytes, final PDF and JSON; returns the bytes to print."""
+        final_bin = root / "final" / f"{stem}.bin"
+        final = replace_signature(final_bin.read_bytes(), result, self.paper_dots)
+        final_bin.write_bytes(final)
+        elements = EscPosParser(self.paper_dots).parse(final)
+        PdfRenderer(self.paper_mm, self.paper_dots).render(elements, root / "final" / f"{stem}.pdf")
+        record = self._read_record(root, stem)
+        previous = record.get("fiscal") or {}
+        fiscal_record = result.as_record(doc)
+        fiscal_record["resigned"] = datetime.now().isoformat(timespec="seconds")
+        fiscal_record["first_error"] = previous.get("error")
+        if copy:
+            fiscal_record["copies_printed"] = previous.get("copies_printed", 0) + 1
+        record["fiscal"] = fiscal_record
+        lines = elements_to_lines(elements)
+        record["line_count"] = len(lines)
+        record["lines"] = {f"line_{i:03d}": text for i, text in enumerate(lines, 1)}
+        (root / "json" / f"{stem}.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        return inject(final, COPY_HEADER) if copy else final
 
     def _finish(self, job: dict, doc: str, result: SignResult | None) -> None:
         stem, peer, data, root, category = job["stem"], job["peer"], job["data"], job["root"], job["category"]
@@ -304,9 +439,12 @@ class PrintServer(QObject):
             if result.ok:
                 log.info("%s for %s: %s (Z %s)%s", what, stem, result.signature, result.z_no,
                          f" - {result.note}" if result.note else "")
+                if result.kind == "sign" and self._maybe_pending:
+                    self.resign()  # the fiscal device is back: sign the receipts that printed without signature
             else:
                 log.warning("%s of %s failed: %s", what, stem, result.error)
                 self.fiscal_failed.emit(stem, f"{what}: {result.error}")
+                self._maybe_pending = True
             printed = insert_signature(printed, result, self.paper_dots)
 
         pdf_path = root / "pdf" / f"{stem}.pdf"

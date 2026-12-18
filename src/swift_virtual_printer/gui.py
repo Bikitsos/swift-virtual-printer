@@ -64,7 +64,7 @@ from .main import PAPER_SIZES
 from .server import AUTO_CUT, SUBFOLDERS, PrintServer, misc_dir_for, zreports_dir_for
 from .printer_status import PrinterStatus, check_status
 from . import fiscal
-from .fiscal import COPY_HEADER, FiscalSettings, FiscalStatus, replace_signature
+from .fiscal import COPY_HEADER, FiscalSettings, FiscalStatus
 from .logo import inject
 from .updater import Release, UpdateChecker, UpdateDownloader, can_self_update, is_newer, run_installer
 
@@ -473,8 +473,6 @@ class SettingsDialog(QDialog):
 class MainWindow(QMainWindow):
     _printer_status_signal = Signal(object, bool)
     _fiscal_status_signal = Signal(object, bool)
-    _resign_signal = Signal(object, str, object)
-    _resign_done_signal = Signal()
     _tool_signal = Signal(object, object)  # callback, result of a background fiscal call
 
     def __init__(self, log_emitter: LogEmitter) -> None:
@@ -505,10 +503,6 @@ class MainWindow(QMainWindow):
         self._fiscal_timer = QTimer(self)
         self._fiscal_timer.setInterval(FISCAL_CHECK_SECONDS * 1000)
         self._fiscal_timer.timeout.connect(self.check_fiscal)
-        self._resigning = False
-        self._resign_results: dict = {}
-        self._resign_signal.connect(self._on_resigned)
-        self._resign_done_signal.connect(self._on_resign_done)
         self._tool_signal.connect(lambda callback, result: callback(result))
         self._z_warned: tuple | None = None
         self._z_timer = QTimer(self)
@@ -614,13 +608,13 @@ class MainWindow(QMainWindow):
         preview = QPushButton("Preview")
         preview.clicked.connect(self.preview_selected)
         reprint = QPushButton("Reprint")
-        reprint.setToolTip("Signed receipts are printed with a large COPY at the top.")
+        reprint.setToolTip("Receipts and Z reports are reprinted with a large COPY at the top.")
         reprint.clicked.connect(self._reprint_selected)
         self.resign_button = QPushButton("Re-sign / Retry Z")
         self.resign_button.setToolTip("Sign unsigned receipts or retry a failed fiscal Z (the fiscal device must be online).")
         self.resign_button.clicked.connect(self._resign_selected)
         self.resign_print = QCheckBox("Print after re-signing")
-        self.resign_print.setChecked(True)
+        self.resign_print.setChecked(False)
         self.issue_z_button = QPushButton("Issue Z...")
         self.issue_z_button.setToolTip("Close the fiscal day on the Cy-Net (make_z) and print the Z data.")
         self.issue_z_button.clicked.connect(self.issue_z_now)
@@ -640,8 +634,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(table, 1)
         layout.addLayout(actions)
         layout.addWidget(_hint(
-            "Tap a row to select it, double-tap to preview. Reprints of signed receipts get a large COPY at the top. "
-            "Re-sign with nothing selected on the Unsigned list re-signs all of them."
+            "Tap a row to select it, double-tap to preview. Reprints of receipts and Z reports get a large COPY at the top. "
+            "Unsigned receipts are signed automatically when the fiscal device is back (no reprint needed)."
         ))
         return page
 
@@ -1298,13 +1292,17 @@ class MainWindow(QMainWindow):
             return
         message = "Issue the fiscal Z (daily zeroset) now?\n\nThis closes the fiscal day and cannot be undone."
         unsigned = self._unsigned_today()
+        server = self.server if self.server and self.server._fiscal else None
         if unsigned:
-            message += f"\n\n{unsigned} receipt(s) from today are still UNSIGNED and will not be in this Z."
+            message += (f"\n\n{unsigned} receipt(s) from today are still UNSIGNED. They are signed first, "
+                        "so they are part of this Z." if server else
+                        f"\n\n{unsigned} receipt(s) from today are still UNSIGNED and will not be in this Z.")
         if QMessageBox.question(self, "Issue Z now", message) != QMessageBox.StandardButton.Yes:
             return
         self.statusBar().showMessage("Issuing the fiscal Z...")
         logging.info("Service: issuing the fiscal Z")
-        self.run_fiscal_tool(lambda: fiscal.issue_z(settings.host, settings.port), self._on_manual_z)
+        call = server.make_z if server else (lambda: fiscal.issue_z(settings.host, settings.port))
+        self.run_fiscal_tool(call, self._on_manual_z)
 
     def _on_manual_z(self, result) -> None:
         if isinstance(result, Exception) or not result.ok:
@@ -1655,6 +1653,7 @@ class MainWindow(QMainWindow):
         server.fiscal_warning.connect(
             lambda message: self.tray.showMessage("Fiscal Z", message, QSystemTrayIcon.MessageIcon.Warning, 10000)
         )
+        server.resign_finished.connect(self._on_resign_done)
         self.server = server
         self._set_running(True)
         # Target may have changed: forget the old status and check the (new) real printer.
@@ -1842,7 +1841,7 @@ class MainWindow(QMainWindow):
         data = path.read_bytes()
         record = _fiscal_record(job) if job.root in (self.output_dir, self.zreports_dir) else None
         if copy is None:
-            copy = bool(record and record.get("signed"))
+            copy = record is not None  # every legal (fiscal) document is reprinted as a COPY
         if copy:
             data = inject(data, COPY_HEADER)
             self._update_fiscal_record(job, lambda r: r.update(copies_printed=r.get("copies_printed", 0) + 1))
@@ -1878,7 +1877,9 @@ class MainWindow(QMainWindow):
     def _resign_selected(self) -> None:
         jobs = self._selected_jobs()
         if not jobs and self.filter_buttons["unsigned"].isChecked():
-            jobs = [self._job_at_row(row) for row in range(self.jobs_table.rowCount())]
+            # Failed Zs are only retried when selected on purpose: a retry closes the fiscal day.
+            rows = [self._job_at_row(row) for row in range(self.jobs_table.rowCount())]
+            jobs = [job for job in rows if job.root == self.output_dir]
         self.resign_jobs(jobs)
 
     def _update_fiscal_record(self, job: Job, change) -> None:
@@ -1894,28 +1895,19 @@ class MainWindow(QMainWindow):
         pending = []
         for job in jobs:
             record = _fiscal_record(job)
-            if not record or record.get("signed"):
-                continue
-            if record.get("type") == "z":
-                pending.append((job, "", "z"))
-            elif record.get("doc"):
-                pending.append((job, record["doc"], "sign"))
+            if record and not record.get("signed") and (record.get("type") == "z" or record.get("doc")):
+                pending.append((job, record.get("type", "sign")))
         if not pending:
             QMessageBox.information(self, "Re-sign", "Select one or more UNSIGNED receipts or a failed Z first.")
             return
-        # Receipts first, so they are included in the Z if both are retried together.
-        pending.sort(key=lambda item: item[2] == "z")
-        z_count = sum(1 for *_, kind in pending if kind == "z")
-        settings = self._fiscal_settings()
-        if settings.mode != fiscal.REST:
-            QMessageBox.information(self, "Re-sign", "Re-signing uses the RESTful API (Settings > Fiscal device).")
+        if self.server is None or self.server._fiscal is None:
+            QMessageBox.information(self, "Re-sign", "Receipt signing is not turned on (Settings > Fiscal device).")
             return
+        z_count = sum(1 for _, kind in pending if kind == "z")
         print_after = self.resign_print.isChecked()
         if print_after and not self.active_forward_target().enabled:
             QMessageBox.information(self, "Re-sign", "No real printer is set up, so the documents will only be signed, not printed.")
             print_after = False
-        if self._resigning:
-            return
         parts = []
         if len(pending) - z_count:
             parts.append(f"sign {len(pending) - z_count} receipt(s)")
@@ -1923,71 +1915,27 @@ class MainWindow(QMainWindow):
             parts.append("issue the fiscal Z (daily zeroset), which cannot be undone")
         answer = QMessageBox.question(
             self, "Re-sign",
-            f"Now {' and '.join(parts)} with the fiscal device" + (" and print the result" if print_after else "") + "?",
+            f"Now {' and '.join(parts)} with the fiscal device" + (" and print them as COPY" if print_after else "") + "?",
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
-        self._resigning = True
-        self._resign_results = {"ok": 0, "failed": 0, "error": "", "print": print_after}
+        if not self.server.resign([(job.root, job.stem) for job, _ in pending], print_after):
+            QMessageBox.information(self, "Re-sign", "Re-signing is already running. Try again in a moment.")
+            return
         self.statusBar().showMessage(f"Sending {len(pending)} document(s) to the fiscal device...")
 
-        def run() -> None:
-            for job, doc, kind in pending:
-                try:
-                    if kind == "z":
-                        result = fiscal.issue_z(settings.host, settings.port)
-                    else:
-                        result = fiscal.sign_document(settings.host, settings.port, doc)
-                except Exception as exc:  # keep going with the other documents
-                    result = fiscal.SignResult(False, error=str(exc), kind=kind)
-                self._resign_signal.emit(job, doc, result)
-            self._resign_done_signal.emit()
-
-        threading.Thread(target=run, name="resign", daemon=True).start()
-
-    def _on_resigned(self, job: Job, doc: str, result: fiscal.SignResult) -> None:
-        if not result.ok:
-            self._resign_results["failed"] += 1
-            self._resign_results["error"] = result.error
-            logging.warning("Re-signing %s failed: %s", job.stem, result.error)
-            return
-        try:
-            self._apply_signature(job, doc, result)
-        except (OSError, ValueError) as exc:
-            logging.error("Signed %s but could not update its files: %s", job.stem, exc)
-        self._resign_results["ok"] += 1
-        logging.info("Re-signed %s: %s (Z %s)", job.stem, result.signature, result.z_no)
-        if self._resign_results["print"]:
-            self.reprint_job(job, copy=False, ask=False)
-
-    def _apply_signature(self, job: Job, doc: str, result: fiscal.SignResult) -> None:
-        """Put the new signature into the job's final bytes, final PDF and JSON."""
-        paper_mm, paper_dots = PAPER_SIZES[self.paper_combo.currentData()]
-        final = replace_signature(job.final_bin.read_bytes(), result, paper_dots)
-        job.final_bin.write_bytes(final)
-        elements = EscPosParser(paper_dots).parse(final)
-        PdfRenderer(paper_mm, paper_dots).render(elements, job.final_pdf)
-        record = json.loads(job.json.read_text(encoding="utf-8"))
-        previous = record.get("fiscal") or {}
-        fiscal_record = result.as_record(doc)
-        fiscal_record["resigned"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-        fiscal_record["first_error"] = previous.get("error")
-        record["fiscal"] = fiscal_record
-        lines = elements_to_lines(elements)
-        record["line_count"] = len(lines)
-        record["lines"] = {f"line_{i:03d}": text for i, text in enumerate(lines, 1)}
-        job.json.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    def _on_resign_done(self) -> None:
+    def _on_resign_done(self, signed: int, failed: int, error: str, manual: bool) -> None:
         self.update_z_deadline()
-        self._resigning = False
-        results = self._resign_results
         self.refresh_jobs()
-        message = f"Signed {results['ok']} receipt(s)."
-        if results["failed"]:
-            message += f"\n{results['failed']} could not be signed: {results['error']}"
+        message = f"Signed {signed} receipt(s)."
+        if failed:
+            message += f"\n{failed} could not be signed: {error}"
         self.statusBar().showMessage(message.replace("\n", " "), 8000)
-        (QMessageBox.warning if results["failed"] else QMessageBox.information)(self, "Re-sign", message)
+        if manual:
+            (QMessageBox.warning if failed else QMessageBox.information)(self, "Re-sign", message)
+        elif signed:
+            self.tray.showMessage("Fiscal device is back", f"{signed} receipt(s) printed without signature are now signed.",
+                                  QSystemTrayIcon.MessageIcon.Information, 8000)
 
     # -- real printer status -------------------------------------------------
 
@@ -2082,6 +2030,8 @@ class MainWindow(QMainWindow):
         self._fiscal_checking = False
         previous, self._fiscal_status = self._fiscal_status, status
         self._show_fiscal_status(status)
+        if status.ok and self.server and self.server._maybe_pending:
+            self.server.resign()
         changed = previous is None or (previous.state, previous.problems) != (status.state, status.problems)
         if changed or manual:
             log = logging.info if status.ok else logging.warning

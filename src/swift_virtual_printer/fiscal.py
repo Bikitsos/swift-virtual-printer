@@ -10,7 +10,7 @@ import urllib.request
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from .escpos import FONT_CELLS, EscPosParser
+from .escpos import FONT_CELLS, EscPosParser, elements_to_lines
 
 OFF, REST, FILES = "off", "rest", "files"
 DEFAULT_COMMAND_DIR = r"C:\FISCAL_REQUESTANSWER\COMMAND"
@@ -131,7 +131,8 @@ def _rest_status(host: str, port: int, timeout: float = 8.0) -> FiscalStatus:
 
 IMAGE_PLACEHOLDER = "[ΕΙΚΟΝΑ]"  # required by the driver wherever a graphic is printed
 DOC_ENCODING = "cp1253"  # Greek Windows code page, one of those the driver accepts
-NO_SIGNATURE_TEXT = ("THERE IS NO FISCAL SIGNATURE", "DUE TO FISCAL DEVICE FAILURE")
+LEGAL_RECEIPT = "**** LEGAL RECEIPT ****"
+NO_SIGNATURE_TEXT = "There is no fiscal signature due to FSD failure"
 
 
 @dataclass(frozen=True)
@@ -265,31 +266,54 @@ def resend_files(host: str, port: int) -> tuple[bool, str]:
     return True, "The driver resent the sign files."
 
 
-def signature_lines(result: SignResult, width: int) -> list[str]:
-    """Text lines of the block printed under a receipt (centred by the printer)."""
-    rule = "-" * width
+def format_serial(serial: str) -> str:
+    """'CP 00600543' (as the driver sends it) -> 'CP-00600543' (as on the reference receipts)."""
+    return "-".join(serial.split())
+
+
+def _wrap(text: str, width: int) -> list[str]:
+    lines, current = [], ""
+    for word in text.split():
+        if current and len(current) + 1 + len(word) > width:
+            lines.append(current)
+            current = word
+        else:
+            current = f"{current} {word}".strip()
+    return lines + [current] if current else lines
+
+
+def signature_lines(result: SignResult, width: int, legal: bool = True) -> list[str]:
+    """Text lines printed under a receipt or Z report (the first line, LEGAL RECEIPT, is centred)."""
+    lines = [LEGAL_RECEIPT, ""] if legal else []
     if not result.ok:
-        return [rule, *NO_SIGNATURE_TEXT, rule]
+        return lines + _wrap(NO_SIGNATURE_TEXT, width)
+    if result.kind == "z":
+        lines += [f"A/A Number of Z-report: {result.z_no}", f"Number of legal receipts: {result.daily_signatures}"]
     sig = result.signature
-    title = "FISCAL Z REPORT" if result.kind == "z" else "FISCAL SIGNATURE"
-    count_label = "Signatures" if result.kind == "z" else "Sign"
-    lines = [rule, title, sig[:20], sig[20:40]]
-    # Each entry is printed on one line if it fits the paper, otherwise one part per line.
-    for parts in (
-        (f"Device: {result.device_serial}", f"Z: {result.z_no}"),
-        (f"{count_label}: {result.daily_signatures} / {result.total_signatures}", result.printed_datetime),
-    ):
-        joined = "   ".join(p for p in parts if p)
-        lines.extend([joined] if len(joined) <= width else [p for p in parts if p])
+    lines += [f"FES S/N: {format_serial(result.device_serial)}", "Signature:"]
+    lines += [sig] if len(sig) <= width else [sig[i:i + 20] for i in range(0, len(sig), 20)]
     if result.note:
         lines.append(f"({result.note})")
-    return [line for line in lines if line] + [rule]
+    return lines
 
 
-def signature_escpos(result: SignResult, width: int) -> bytes:
-    """ESC/POS bytes for the signature block: normal font, centred, then left alignment again."""
-    text = "".join(f"{line[:width]}\n" for line in signature_lines(result, width))
-    return b"\x1b!\x00\x1d!\x00\x1dB\x00\x1ba\x01" + text.encode("ascii", errors="replace") + b"\x1ba\x00"
+def signature_escpos(result: SignResult, width: int, legal: bool = True) -> bytes:
+    """ESC/POS bytes for the block: normal font, LEGAL RECEIPT centred, the rest left aligned."""
+    lines = [line[:width] for line in signature_lines(result, width, legal)]
+    reset = b"\x1b!\x00\x1d!\x00\x1dB\x00\x1bE\x00"
+    if legal:
+        head = b"\x1ba\x01" + lines[0].encode("ascii") + b"\n\x1ba\x00"
+        lines = lines[1:]
+    else:
+        head = b"\x1ba\x00"
+    return reset + head + "".join(f"{line}\n" for line in lines).encode("ascii", errors="replace")
+
+
+# Block used for unsigned receipts before v1.2; still recognised when such a receipt is re-signed.
+def _legacy_failed_block(width: int) -> bytes:
+    rule = "-" * width
+    text = "".join(f"{line}\n" for line in (rule, "THERE IS NO FISCAL SIGNATURE", "DUE TO FISCAL DEVICE FAILURE", rule))
+    return b"\x1b!\x00\x1d!\x00\x1dB\x00\x1ba\x01" + text.encode("ascii") + b"\x1ba\x00"
 
 
 # Big bold centred "COPY" printed at the top of reprints of signed receipts (GS ! 0x22 = triple size).
@@ -301,21 +325,33 @@ def chars_per_line(paper_dots: int) -> int:
 
 
 def insert_signature(printed: bytes, result: SignResult, paper_dots: int) -> bytes:
-    """Insert the signature block after the last printed text line, before the feed and cut."""
+    """Insert the signature block after the last printed text line, before the feed and cut.
+
+    LEGAL RECEIPT is added unless the POS already printed it.
+    """
     parser = EscPosParser(paper_dots)
-    parser.parse(printed)
+    elements = parser.parse(printed)
     position = parser.text_end_before_cut if parser.text_end_before_cut is not None else parser.text_end
     if position is None:
         position = len(printed)
-    return printed[:position] + signature_escpos(result, chars_per_line(paper_dots)) + printed[position:]
+    return printed[:position] + signature_escpos(result, chars_per_line(paper_dots), _needs_legal(elements)) + printed[position:]
+
+
+def _needs_legal(elements) -> bool:
+    return not any("LEGAL RECEIPT" in line.upper() for line in elements_to_lines(elements))
 
 
 def replace_signature(final: bytes, result: SignResult, paper_dots: int) -> bytes:
-    """Swap the 'no fiscal signature' notice of an unsigned receipt for a new signature block."""
+    """Swap the 'no fiscal signature' notice of an unsigned document for the new signature block."""
     width = chars_per_line(paper_dots)
-    failed = signature_escpos(SignResult(False), width)
-    if failed in final:
-        return final.replace(failed, signature_escpos(result, width), 1)
+    for legal in (True, False):
+        failed = signature_escpos(SignResult(False), width, legal)
+        if failed in final:
+            return final.replace(failed, signature_escpos(result, width, legal), 1)
+    legacy = _legacy_failed_block(width)
+    if legacy in final:
+        legal = _needs_legal(EscPosParser(paper_dots).parse(final.replace(legacy, b"")))
+        return final.replace(legacy, signature_escpos(result, width, legal), 1)
     return insert_signature(final, result, paper_dots)
 
 

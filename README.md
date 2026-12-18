@@ -70,8 +70,8 @@ The main window is made for everyday use on a touch screen, with large buttons a
 - **Filter buttons:** *Receipts*, *Z reports*, *Unsigned (N)* (receipts not signed and failed fiscal Z reports) and *All documents* (including misc).
 - **Documents table:** time, type, status (*Printed*, *Signed*, *Re-signed*, *UNSIGNED*, *Z issued*, *Z (day already closed)*, *Z FAILED*), signature or error, and the job name. Tap to select (Ctrl/Shift for several), swipe to scroll, double-tap to preview.
 - **Preview** shows the receipt. You can switch between *Final (as printed, with logo)* and *As received from the POS*, zoom, **Reprint**, or open the PDF.
-- **Reprint** sends the final bytes to the real printer. Signed receipts get a large **COPY** at the top.
-- **Re-sign / Retry Z** signs unsigned receipts or retries a failed fiscal Z. With nothing selected on the *Unsigned* list, it does all of them. **Print after re-signing** prints them straight away.
+- **Reprint** sends the final bytes to the real printer. Receipts and Z reports get a large **COPY** at the top.
+- **Re-sign / Retry Z** signs unsigned receipts or retries a failed fiscal Z (unsigned receipts are also signed automatically when the device is back). With nothing selected on the *Unsigned* list, it does all unsigned receipts. **Print after re-signing** prints them as COPY.
 - **Issue Z...** closes the fiscal day on the Cy-Net (see [Issue Z](#fiscal-tools)).
 - Right-click (or press and hold) a row for: Preview, Reprint, Re-sign, Open final PDF, Open PDF as received, Open JSON, Copy JSON path, Show in folder.
 - The fiscal buttons are only shown when the fiscal device is connected through the RESTful API.
@@ -108,7 +108,7 @@ The main window shows a **Fiscal** status card. With *Check every 60 s* turned o
 
 #### Signing receipts
 
-With **Sign receipts with the fiscal device before printing** ticked (RESTful API only, off by default), every **receipt** is signed before it is printed. Misc documents and Z reports are not signed, and Z reports are never issued automatically.
+With **Sign receipts with the fiscal device before printing** ticked (RESTful API only, off by default), every **receipt** is signed before it is printed. Misc documents are not signed; Z reports are handled by the [fiscal Z](#fiscal-z-daily-zeroset) option.
 
 1. The final receipt text (marker removed) is sent to `POST /sign_doc` as `{"doc": "..."}`.
    - Lines are separated by `\r\n`.
@@ -116,60 +116,69 @@ With **Sign receipts with the fiscal device before printing** ticked (RESTful AP
    - Cuts and trailing blank lines are left out.
    - Characters outside the Greek Windows code page 1253 become `?`, so the device doesn't reject the receipt.
 2. The app waits up to 10 seconds for the answer, without blocking the window.
-3. The signature block is printed after the last line of the receipt, before the paper feed and cut. It's centred and fits 80 mm and 58 mm paper:
+3. The signature block is printed after the last line of the receipt, before the paper feed and cut, as on the Cyprus reference receipts. `**** LEGAL RECEIPT ****` is centred and is left out if the POS already printed it. On 58 mm paper the signature is split into two lines of 20.
 
 ```
-------------------------------------------------
-                FISCAL SIGNATURE
-              6902AA9C38EC59C3AAB9
-              AF13282223FC63EC4B6E
-         Device: CP 00699030   Z: 0145
-      Sign: 00006 / 00585   28/04/23 03:18
-------------------------------------------------
+            **** LEGAL RECEIPT ****
+
+FES S/N: CP-00600543
+Signature:
+7E2FC62ED90E68E404058D11F89DF4D4698F5BEA
 ```
 
-If signing fails (driver not reachable, device disconnected, paper end, Z time limit, ...), the receipt still prints, with the text the Cy-Net manual requires:
+If signing fails (driver not reachable, device disconnected, paper end, Z time limit, ...), the receipt still prints as a legal receipt, with the note required by law:
 
 ```
-THERE IS NO FISCAL SIGNATURE
-DUE TO FISCAL DEVICE FAILURE
+            **** LEGAL RECEIPT ****
+
+There is no fiscal signature due to FSD failure
 ```
 
 A tray warning appears, the error is logged, and the job shows in **red as UNSIGNED** in the main window. The job's JSON gets a `"fiscal"` section with the `doc` that was sent and either the signature data (`signature`, `device_serial`, `z_no`, `daily_signatures`, `total_signatures`, `date`, `time`) or the `error`. On the command line: `--fiscal-sign [--fiscal-host 127.0.0.1] [--fiscal-port 9999]`.
 
-#### Re-sign and copies
+#### Automatic re-signing, re-sign and copies
 
 The main window lists every document. Signed receipts are green (*Signed* or *Re-signed*, with the signature and the number of copies printed). Unsigned receipts are red (*UNSIGNED*, with the error). The **Unsigned** button shows how many are waiting.
 
-- **Re-sign / Retry Z:** when the fiscal device is back online, select one or more unsigned receipts (or open the *Unsigned* list and select nothing to do all of them).
+- **Automatic re-signing:** receipts printed with the failure note (last 31 days) are sent to `sign_doc` again automatically, **without reprinting** them:
+  - as soon as a new receipt is signed again (the device is back),
+  - when the fiscal status check reports *Ready*,
+  - every 60 seconds while some are still pending,
+  - and always **before a Z**, so they are part of it.
+  The oldest is signed first, and a run stops at the first failure. A tray message reports how many were signed.
+- **Re-sign / Retry Z:** does the same by hand for the selected documents (or, with nothing selected on the *Unsigned* list, for all unsigned receipts; failed Zs only when selected).
   - The exact same `doc` text is sent to `sign_doc` again.
-  - On success, the *no fiscal signature* notice in the final receipt is replaced by the signature block.
+  - On success, the *no fiscal signature* note in the final receipt is replaced by the signature block.
   - The final `.bin`, final PDF and JSON are updated. The JSON gets `resigned` (time) and `first_error`.
-  - With **Print after re-signing** ticked (the default), the signed receipt is printed straight away, without COPY, because it's the first signed print of that receipt.
-- **Reprint:** a reprint of a **signed** receipt from the app gets a large, bold, centred **COPY** at the very top, and the JSON counts `copies_printed`. Reprints of unsigned receipts are printed unchanged.
+  - With **Print after re-signing** ticked (off by default; the law doesn't require a reprint), the signed receipt is printed as a **COPY**.
+- **Reprint:** every reprint of a receipt or Z report (signed or not) gets a large, bold, centred **COPY** at the very top, and the JSON counts `copies_printed`. All fiscal calls (new receipts, re-signing, Z) go to the device one at a time.
 - **Preview** or double-tap shows the final receipt.
 
 #### Fiscal Z (daily zeroset)
 
 With **Issue the fiscal Z (daily zeroset) when the POS prints a Z report** ticked (RESTful API only, off by default), a job that matches the [Z report rule](#z-reports) closes the fiscal day on the Cy-Net. No receipt data is sent: the device already holds the day's signatures.
 
-1. `check_system` is called first.
+1. Receipts that printed with the failure note are signed first, so they are part of this Z. If that fails, a tray warning says how many will not be in it.
+2. `check_system` is called.
    - If no receipts were signed since the last Z (`daily_signatures` = 0), the day is **not** closed again. `get_z` returns the last Z, and it is printed with the note *(Day already closed: last Z)*. This protects against a reprinted or duplicate Z report.
-   - Otherwise `make_z` issues the Z (up to 90 s, the device may print or ask for input).
-2. If receipts from today are still **UNSIGNED**, a tray warning appears, because they won't be part of this Z. Re-sign them first if you can.
-3. A Z block is added to the POS's Z report before the cut:
+   - Otherwise `make_z` issues the Z (up to 90 s). The FSD prints its own Z report at the same time; keep both together.
+3. The Z data is added to the POS's Z report before the cut, as on the reference Z reports:
 
 ```
-------------------------------------------------
-                FISCAL Z REPORT
-              72CC4C094B30462362B6
-              199AADD857BDC1B231D4
-            Device: CP 00699030   Z: 145
-       Signatures: 6 / 585   28/04/23 03:39
-------------------------------------------------
+            **** LEGAL RECEIPT ****
+
+A/A Number of Z-report: 22
+Number of legal receipts: 2
+FES S/N: CP-00600543
+Signature:
+AF5323E9467CECE64BC25E2AC327B85AF300CD7D
 ```
 
-If it fails, the Z report prints *THERE IS NO FISCAL SIGNATURE DUE TO FISCAL DEVICE FAILURE*. It appears in red as **Z FAILED** in the main window (also on the *Unsigned* list). Select it and click **Re-sign / retry Z** (or right-click → *Retry fiscal Z*) when the device is back. The same check prevents a second Z if the day was closed in the meantime. Z reports are listed with type *Z report* and status *Z issued*, *Z (day already closed)* or *Z FAILED*. Reprints of a fiscal Z report also get **COPY**. On the command line: `--fiscal-z`.
+If it fails, the Z report prints *There is no fiscal signature due to FSD failure*. It appears in red as **Z FAILED** in the main window. It is **not** retried automatically (a retry would close the fiscal day): the receipts are signed when the device is back and are part of the next Z. You can still select it and click **Re-sign / Retry Z**. The same check prevents a second Z if the day was closed in the meantime. Z reports are listed with type *Z report* and status *Z issued*, *Z (day already closed)* or *Z FAILED*. On the command line: `--fiscal-z`.
+
+#### Cyprus test scenarios
+
+The three FSD test scenarios (normal day; FSD disconnected for receipt #2; FSD disconnected for receipt #2, the Z and receipt #3) behave as on the reference photos: receipts printed during the failure are legal receipts with the failure note, they are signed automatically once the FSD answers (no reprint), and the next Z shows all of them in *Number of legal receipts* (e.g. 4 in scenario 3).
 
 #### Z deadline reminder and capacity warnings
 
